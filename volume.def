@@ -1,0 +1,6 @@
+LIBRARY NijyueiVolume
+EXPORTS
+    audio_init
+    audio_read
+    audio_page=_audio_page@16
+    game_window=_game_window@16
