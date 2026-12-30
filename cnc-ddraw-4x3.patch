@@ -1,0 +1,148 @@
+diff --git a/src/dd.c b/src/dd.c
+index e69063a..c97b019 100644
+--- a/src/dd.c
++++ b/src/dd.c
+@@ -733,6 +733,15 @@ HRESULT dd_SetDisplayMode(DWORD dwWidth, DWORD dwHeight, DWORD dwBPP, DWORD dwFl
+     BOOL border = g_config.border;
+     BOOL nonexclusive = FALSE;
+
++    // Use the full monitor, not the monitor minus the native menu.
++    static HMENU saved_menu;
++    if (g_config.windowed && g_config.fullscreen && GetMenu(g_ddraw.hwnd)) {
++        saved_menu = GetMenu(g_ddraw.hwnd);
++        SetMenu(g_ddraw.hwnd, NULL);
++    } else if (!g_config.fullscreen && saved_menu && IsMenu(saved_menu)) {
++        SetMenu(g_ddraw.hwnd, saved_menu);
++        saved_menu = NULL;
++    }
+     if (g_config.fullscreen)
+     {
+         g_ddraw.render.width = g_ddraw.mode.dmPelsWidth;
+@@ -771,7 +780,15 @@ HRESULT dd_SetDisplayMode(DWORD dwWidth, DWORD dwHeight, DWORD dwBPP, DWORD dwFl
+         g_config.hotkeys.toggle_fullscreen = 0;
+     }
+
+-    if (!zooming || g_config.fullscreen)
++    if (g_config.windowed && !g_config.fullscreen && g_config.maintas && g_ddraw.renderer == gdi_render_main)
++    {
++        int w = g_ddraw.render.width ? g_ddraw.render.width : 800;
++        int h = g_ddraw.render.height ? g_ddraw.render.height : 600;
++        w = max(400, min(w, (h * 4 + 1) / 3));
++        g_ddraw.render.width = w;
++        g_ddraw.render.height = (w * 3 + 2) / 4;
++    }
++    else if (!zooming || g_config.fullscreen)
+     {
+         if (g_ddraw.render.width < g_ddraw.width)
+         {
+diff --git a/src/render_gdi.c b/src/render_gdi.c
+index c7292ed..78b84c9 100644
+--- a/src/render_gdi.c
++++ b/src/render_gdi.c
+@@ -34,7 +34,7 @@ DWORD WINAPI gdi_render_main(void)
+             strlen(g_oglu_version) > 10 ? "" : g_oglu_version);
+     }
+
+-    Sleep(500);
++    Sleep(16);
+
+     fpsl_init();
+
+@@ -99,6 +99,17 @@ DWORD WINAPI gdi_render_main(void)
+                 FillRect(g_ddraw.render.hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+             }
+
++            // Keep pillarboxes black even when the game repaints outside the viewport.
++            if (g_config.fullscreen) {
++                int x = g_ddraw.render.viewport.x, y = g_ddraw.render.viewport.y;
++                int w = g_ddraw.render.width, h = g_ddraw.render.height;
++                int r = x + g_ddraw.render.viewport.width, b = y + g_ddraw.render.viewport.height;
++                HDC dc = g_ddraw.render.hdc;
++                if (x) PatBlt(dc,0,0,x,h,BLACKNESS);
++                if (w>r) PatBlt(dc,r,0,w-r,h,BLACKNESS);
++                if (y) PatBlt(dc,0,0,w,y,BLACKNESS);
++                if (h>b) PatBlt(dc,0,b,w,h-b,BLACKNESS);
++            }
+             int lines_copied = 0;
+
+             if (g_ddraw.bnet_active)
+diff --git a/src/wndproc.c b/src/wndproc.c
+index 76f3387..964124c 100644
+--- a/src/wndproc.c
++++ b/src/wndproc.c
+@@ -6,6 +6,7 @@
+ #include "hook.h"
+ #include "mouse.h"
+ #include "render_d3d9.h"
++#include "render_gdi.h"
+ #include "config.h"
+ #include "screenshot.h"
+ #include "winapi_hooks.h"
+@@ -39,6 +40,8 @@ LRESULT CALLBACK fake_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
+
+     static BOOL in_size_move = FALSE;
+     static int redraw_count = 0;
++    BOOL live = g_config.windowed && !g_config.fullscreen && g_config.maintas &&
++                g_ddraw.renderer == gdi_render_main && g_ddraw.width > 1 && g_ddraw.height > 1;
+
+     switch (uMsg)
+     {
+@@ -324,6 +327,31 @@ LRESULT CALLBACK fake_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
+     case WM_SIZING:
+     {
+         RECT* windowrc = (RECT*)lParam;
++        if (live && windowrc) {
++            RECT frame, client;
++            if (!real_GetWindowRect(hWnd,&frame) || !real_GetClientRect(hWnd,&client)) break;
++            int dx = frame.right - frame.left - client.right;
++            int dy = frame.bottom - frame.top - client.bottom;
++            int w = windowrc->right - windowrc->left - dx;
++            int h = windowrc->bottom - windowrc->top - dy;
++            BOOL vertical = wParam == WMSZ_TOP || wParam == WMSZ_BOTTOM ||
++                (wParam != WMSZ_LEFT && wParam != WMSZ_RIGHT &&
++                 abs(h-client.bottom)*4 > abs(w-client.right)*3);
++            if (vertical) {
++                h = max(300,h);
++                w = (4*h+1)/3;
++            } else {
++                w = max(400,w);
++                h = (3*w+2)/4;
++            }
++            if (wParam == WMSZ_LEFT || wParam == WMSZ_TOPLEFT || wParam == WMSZ_BOTTOMLEFT)
++                windowrc->left = windowrc->right - dx - w;
++            else windowrc->right = windowrc->left + dx + w;
++            if (wParam == WMSZ_TOP || wParam == WMSZ_TOPLEFT || wParam == WMSZ_TOPRIGHT)
++                windowrc->top = windowrc->bottom - dy - h;
++            else windowrc->bottom = windowrc->top + dy + h;
++            return TRUE;
++        }
+
+         if (g_config.windowed)
+         {
+@@ -480,6 +508,26 @@ LRESULT CALLBACK fake_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
+
+             if (wParam == SIZE_RESTORED)
+             {
++                if (live && in_size_move && width >= 400 && height >= 300) {
++                    EnterCriticalSection(&g_ddraw.cs);
++                    g_config.window_rect.right = g_ddraw.render.width = width;
++                    g_config.window_rect.bottom = g_ddraw.render.height = height;
++                    g_ddraw.render.viewport.width = width;
++                    g_ddraw.render.viewport.height = height;
++                    g_ddraw.render.viewport.x = g_ddraw.render.viewport.y = 0;
++                    g_ddraw.mouse.x_adjust = g_ddraw.mouse.y_adjust = 0;
++                    g_ddraw.render.scale_w = (float)width / g_ddraw.width;
++                    g_ddraw.render.scale_h = (float)height / g_ddraw.height;
++                    g_ddraw.render.unscale_w = (float)g_ddraw.width / width;
++                    g_ddraw.render.unscale_h = (float)g_ddraw.height / height;
++                    g_ddraw.mouse.scale_x = (float)(width-1)/(g_ddraw.width-1);
++                    g_ddraw.mouse.scale_y = (float)(height-1)/(g_ddraw.height-1);
++                    g_ddraw.mouse.unscale_x = 1.0f / g_ddraw.mouse.scale_x;
++                    g_ddraw.mouse.unscale_y = 1.0f / g_ddraw.mouse.scale_y;
++                    LeaveCriticalSection(&g_ddraw.cs);
++                    ReleaseSemaphore(g_ddraw.render.sem,1,NULL);
++                    return 0;
++                }
+                 /* macOS maximize hack */
+                 if (in_size_move && g_ddraw.render.thread && IsMacOS())
+                 {
